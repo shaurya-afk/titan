@@ -16,6 +16,7 @@ from titan.agent.nodes import (
     AgentRuntimeConfig,
     _select_bounded_messages,
     make_final_response_node,
+    make_history_compaction_node,
     make_initialize_node,
     make_planner_node,
     make_project_analysis_node,
@@ -42,6 +43,7 @@ class FakeExecutor:
     def __init__(self, responses: dict[tuple[str, ...], dict[str, Any]] | None = None) -> None:
         self.responses = responses or {}
         self.commands_run: list[list[str]] = []
+        self.requires_approval = False
 
     def execute(self, command: list[str], timeout: int | None = None) -> dict[str, Any]:
         self.commands_run.append(list(command))
@@ -187,6 +189,61 @@ async def test_planner_validation_and_fallback() -> None:
         assert out_fb["plan"][0]["id"] == "s1"
 
 
+async def test_history_compaction_keeps_recent_context() -> None:
+    runtime = AgentRuntime(
+        model=FakeChatModel([AIMessage(content="Compact summary: earlier decisions and results.")]),  # type: ignore[arg-type]
+        tools=[],
+        executor=FakeExecutor(),  # type: ignore[arg-type]
+        config=AgentRuntimeConfig(max_history_messages=4, compact_after_messages=6),
+    )
+    state = initial_state("t-compact", "new request", ".")
+    state["messages"] = [HumanMessage(id=f"m{i}", content=f"turn {i}") for i in range(9)]
+    result = await make_history_compaction_node(runtime)(state)
+    assert result["conversation_summary"] == "Compact summary: earlier decisions and results."
+    assert len(result["messages"]) == 5
+    assert result["messages"][-1].id == "m4"
+
+
+async def test_windows_verification_requests_each_command_approval() -> None:
+    class NativeExecutor(FakeExecutor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.requires_approval = True
+
+    with TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        model = FakeChatModel(
+            responses=[
+                AIMessage(content="", tool_calls=[{
+                    "id": "done-native",
+                    "name": "complete_task",
+                    "args": {"summary": "No files needed changes."},
+                }]),
+                AIMessage(content="Verification complete."),
+            ],
+            structured_plan=ExecutionPlan(summary="Check task", steps=[]),
+        )
+        executor = NativeExecutor()
+        graph = build_agent_graph(
+            root,
+            model=model,  # type: ignore[arg-type]
+            checkpointer=MemorySaver(),
+            executor=executor,  # type: ignore[arg-type]
+            enable_research=False,
+        )
+        config = {"configurable": {"thread_id": "native-approval"}}
+        result = await graph.ainvoke(initial_state("native", "Check the project", str(root)), config=config)  # type: ignore[arg-type]
+        approvals = 0
+        while result.get("__interrupt__"):
+            request = result["__interrupt__"][0].value
+            assert request["request"]["tool_name"] == "execute_command"
+            approvals += 1
+            result = await graph.ainvoke(Command(resume={"approved": True}), config=config)  # type: ignore[arg-type]
+        assert approvals == 2, f"approval interrupts: {approvals}, commands: {executor.commands_run}"
+        assert len(executor.commands_run) == 2
+        assert result["verification_results"]["passed"] is True
+
+
 def test_bounded_message_history_keeps_tool_pairs() -> None:
     messages = [
         HumanMessage(content="first"),
@@ -228,7 +285,7 @@ def test_policy_classification() -> None:
         {"id": "4", "name": "move_file", "args": {"source": "a.py", "destination": "b.py"}},
         {"id": "5", "name": "move_file", "args": {"source": "a.py", "destination": "pyproject.toml"}},
     ])
-    assert [r.tool_call_id for r in restricted] == ["2", "3", "5"]
+    assert [r.tool_call_id for r in restricted] == ["2", "3", "4", "5"]
 
 
 def test_filesystem_mutation_tools() -> None:
@@ -358,7 +415,7 @@ async def test_verification_and_retry_handling() -> None:
         state = initial_state("t-ver", "Fix app.py", str(root), max_retries=2)
         state["changed_files"] = ["app.py"]
 
-        fail_out = make_verification_node(runtime)(state)
+        fail_out = await make_verification_node(runtime)(state)
         assert fail_out["verification_results"]["passed"] is False
         assert fail_out["retry_count"] == 1
         assert route_after_verification({**state, **fail_out}) == "agent"  # type: ignore[arg-type]
@@ -369,7 +426,7 @@ async def test_verification_and_retry_handling() -> None:
             "stdout": "",
             "stderr": "",
         }
-        pass_out = make_verification_node(runtime)(state)
+        pass_out = await make_verification_node(runtime)(state)
         assert pass_out["verification_results"]["passed"] is True
         assert pass_out["status"] == "completed"
 
@@ -679,6 +736,11 @@ async def test_integration_full_workflow_and_tools() -> None:
             initial_state("task-int", "Change greet to return hello", str(root)),
             config=run_cfg,  # type: ignore[arg-type]
         )
+        while final_state.get("__interrupt__"):
+            final_state = await graph.ainvoke(
+                Command(resume={"approved": True}),
+                config=run_cfg,  # type: ignore[arg-type]
+            )
 
         assert (root / "app.py").read_text() == "def greet():\n    return 'hello'\n"
         assert final_state["status"] == "completed"
@@ -700,6 +762,8 @@ def main() -> None:
     test_state_initialization()
     test_project_analysis()
     asyncio.run(test_planner_validation_and_fallback())
+    asyncio.run(test_history_compaction_keeps_recent_context())
+    asyncio.run(test_windows_verification_requests_each_command_approval())
     test_bounded_message_history_keeps_tool_pairs()
     test_policy_classification()
     test_filesystem_mutation_tools()

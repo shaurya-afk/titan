@@ -1,6 +1,5 @@
 from titan.agent.graph import build_agent_graph, open_sqlite_checkpointer
 from titan.agent.llm import (
-    DEFAULT_MODEL,
     as_text_llm,
     build_chat_model,
     build_run_config,
@@ -14,7 +13,6 @@ __all__ = [
     "AgentRuntimeConfig",
     "AgentState",
     "ApprovalRequest",
-    "DEFAULT_MODEL",
     "as_text_llm",
     "build_agent_graph",
     "build_chat_model",

@@ -60,7 +60,8 @@ def build_filesystem_tools(
 
     @tool
     def get_project_map(max_depth: int = 3) -> str:
-        """Show the project's directory tree. Call this first to get oriented."""
+        """Show the project's directory tree. Use only when you don't know where
+        something is and the project notes don't say."""
         tree = create_project_map(scan_files(root, config))
         return truncate("\n".join(render_tree(tree, max(1, max_depth)))) or "Project is empty."
 

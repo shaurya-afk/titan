@@ -6,17 +6,20 @@ from pathlib import Path
 from typing import Iterator
 
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from titan.agent.llm import as_text_llm, build_chat_model, configure_langsmith
+from titan.agent.prompts import SYSTEM_PROMPT
 from titan.agent.nodes import (
     AgentRuntime,
     AgentRuntimeConfig,
     make_agent_node,
     make_approval_node,
+    make_history_compaction_node,
     make_final_response_node,
     make_initialize_node,
     make_planner_node,
@@ -60,6 +63,8 @@ def build_agent_graph(
     enable_execution: bool = True,
     enable_git: bool = True,
     enable_research: bool = False,
+    extra_tools: list[BaseTool] | None = None,
+    system_prompt: str | None = None,
 ) -> CompiledStateGraph:
     """Assemble and compile TITAN's single-agent LangGraph workflow."""
     configure_langsmith()
@@ -81,15 +86,18 @@ def build_agent_graph(
         registry_tools = [
             t for t in registry_tools if t.name not in ("research_topic", "retrieve_knowledge")
         ]
+    registry_tools.extend(extra_tools or [])
 
     runtime = AgentRuntime(
         model=chat_model,
         tools=registry_tools,
         executor=cmd_executor,
         config=runtime_config,
+        system_prompt=system_prompt or SYSTEM_PROMPT,
     )
 
     graph = StateGraph(AgentState)
+    graph.add_node("compact_history", make_history_compaction_node(runtime))
     graph.add_node("initialize", make_initialize_node(runtime_config))
     graph.add_node("project_analysis", make_project_analysis_node(runtime_config))
     graph.add_node("planner", make_planner_node(runtime))
@@ -99,7 +107,8 @@ def build_agent_graph(
     graph.add_node("verification", make_verification_node(runtime))
     graph.add_node("final", make_final_response_node(runtime))
 
-    graph.add_edge(START, "initialize")
+    graph.add_edge(START, "compact_history")
+    graph.add_edge("compact_history", "initialize")
     graph.add_edge("initialize", "project_analysis")
     graph.add_edge("project_analysis", "planner")
     graph.add_edge("planner", "agent")

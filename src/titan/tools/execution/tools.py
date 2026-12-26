@@ -1,4 +1,4 @@
-"""LangChain tool wrapper for Bubblewrap-backed command execution."""
+"""LangChain tool wrapper for the platform-aware command executor."""
 
 from pathlib import Path
 
@@ -38,7 +38,7 @@ def build_execution_tools(
 
     @tool
     def execute_command(command: list[str]) -> str:
-        """Execute a command inside the Bubblewrap sandbox (no shell, no network).
+        """Execute a command in the platform command boundary (no shell).
         Pass the program and each argument as separate list items, e.g. ['python3', '-m', 'py_compile', 'app.py']."""
         if not command or not all(isinstance(part, str) and part != "" for part in command):
             raise ToolException("Command must be a non-empty list of non-empty strings.")

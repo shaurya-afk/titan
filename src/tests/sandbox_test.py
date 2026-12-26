@@ -1,4 +1,5 @@
 
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -6,6 +7,10 @@ from titan.sandbox.bwrap import BubblewrapSandbox
 
 
 def main():
+    if not sys.platform.startswith("linux"):
+        print("Bubblewrap sandbox checks require Linux; skipped.")
+        return
+
     with TemporaryDirectory() as temp_dir:
         project = Path(temp_dir)
 

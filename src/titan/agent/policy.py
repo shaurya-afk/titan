@@ -134,7 +134,11 @@ def classify_write_approval(path: str) -> str | None:
     return None
 
 
-def classify_tool_calls(tool_calls: list[dict[str, Any]]) -> list[ApprovalRequest]:
+def classify_tool_calls(
+    tool_calls: list[dict[str, Any]],
+    *,
+    require_command_approval: bool = False,
+) -> list[ApprovalRequest]:
     """Inspect pending AIMessage tool calls and return any requiring human approval."""
     requests: list[ApprovalRequest] = []
 
@@ -153,17 +157,30 @@ def classify_tool_calls(tool_calls: list[dict[str, Any]]) -> list[ApprovalReques
         elif name == "execute_command":
             command = args.get("command")
             if isinstance(command, list):
-                reason = classify_command_approval([str(part) for part in command])
+                reason = (
+                    "Native Windows command execution requires explicit approval."
+                    if require_command_approval
+                    else classify_command_approval([str(part) for part in command])
+                )
         elif name in ("write_file", "edit_file"):
             path = str(args.get("path") or "")
-            reason = classify_write_approval(path)
+            reason = classify_write_approval(path) or f"The {name} tool changes project files."
         elif name == "delete_file":
             path = str(args.get("path") or "")
             reason = f"Deleting file '{path}' requires user approval."
         elif name == "move_file":
             source = str(args.get("source") or "")
             destination = str(args.get("destination") or "")
-            reason = classify_write_approval(source) or classify_write_approval(destination)
+            reason = (
+                classify_write_approval(source)
+                or classify_write_approval(destination)
+                or "The move_file tool changes project files."
+            )
+        elif name == "create_directory":
+            path = str(args.get("path") or "")
+            reason = classify_write_approval(path) or "The create_directory tool changes the project."
+        elif name in ("web_search", "web_fetch", "research_topic"):
+            reason = f"The {name} tool accesses external information."
 
         if reason is not None:
             requests.append(

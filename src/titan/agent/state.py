@@ -1,7 +1,6 @@
 """LangGraph state schema and explicit initializer for TITAN."""
 
-import operator
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
@@ -19,17 +18,6 @@ WorkflowStatus = Literal[
 ]
 
 
-def _merge_unique(existing: list[str] | None, updates: list[str] | None) -> list[str]:
-    """Accumulate unique strings while preserving insertion order."""
-    merged = list(existing or [])
-    seen = set(merged)
-    for item in updates or []:
-        if item and item not in seen:
-            seen.add(item)
-            merged.append(item)
-    return merged
-
-
 class AgentState(TypedDict):
     """Typed state passed through TITAN's single-agent LangGraph workflow."""
 
@@ -41,7 +29,7 @@ class AgentState(TypedDict):
     # Project understanding
     project_map: str
     project_info: dict[str, Any]
-    relevant_files: Annotated[list[str], _merge_unique]
+    relevant_files: list[str]
 
     # Planning
     plan: list[dict[str, Any]]
@@ -49,9 +37,10 @@ class AgentState(TypedDict):
 
     # Execution
     messages: Annotated[list[BaseMessage], add_messages]
-    tool_results: Annotated[list[dict[str, Any]], operator.add]
-    changed_files: Annotated[list[str], _merge_unique]
-    errors: Annotated[list[str], operator.add]
+    conversation_summary: NotRequired[str]
+    tool_results: list[dict[str, Any]]
+    changed_files: list[str]
+    errors: list[str]
 
     # Control
     retry_count: int

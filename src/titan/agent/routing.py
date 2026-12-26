@@ -77,7 +77,10 @@ def route_after_approval(state: AgentState) -> ApprovalRoute:
         for call in _pending_executable_calls(last_ai)
         if call.get("name") != "request_approval"
     ]
-    if executable_calls:
+    approved_ids = set(state.get("approved_tool_call_ids") or [])
+    if state.get("approval_status") == "approved" and not approved_ids:
+        return "tools" if executable_calls else "agent"
+    if any(call.get("id") in approved_ids for call in executable_calls):
         return "tools"
     return "agent"
 

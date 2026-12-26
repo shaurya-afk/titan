@@ -3,12 +3,13 @@
 import json
 import logging
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool, tool
 from langgraph.prebuilt import ToolNode
 from langgraph.types import interrupt
@@ -103,6 +104,8 @@ class AgentRuntimeConfig:
     max_retries: int = 2
     max_turns: int = 25
     max_history_messages: int = 20
+    compact_after_messages: int = 32
+    compact_summary_chars: int = 6_000
     max_map_depth: int = 3
     max_map_chars: int = 6_000
     max_tool_summary_chars: int = 600
@@ -118,6 +121,7 @@ class AgentRuntime:
     tools: list[BaseTool]
     executor: ExecuteCommand
     config: AgentRuntimeConfig
+    system_prompt: str = SYSTEM_PROMPT
 
 
 def build_control_tools() -> list[BaseTool]:
@@ -211,6 +215,62 @@ def _select_bounded_messages(
 
     selected.reverse()
     return [msg for group in selected for msg in group]
+
+
+def make_history_compaction_node(runtime: AgentRuntime):
+    """Summarize and remove old messages before a new task grows the checkpoint."""
+
+    async def compact_history(state: AgentState) -> dict[str, Any]:
+        messages = list(state.get("messages") or [])
+        threshold = max(runtime.config.max_history_messages + 1, runtime.config.compact_after_messages)
+        if len(messages) <= threshold:
+            return {}
+
+        recent = _select_bounded_messages(messages, runtime.config.max_history_messages)
+        recent_ids = {message.id for message in recent}
+        old_messages = [message for message in messages if message.id not in recent_ids]
+        if not old_messages:
+            return {}
+
+        transcript: list[str] = []
+        for message in old_messages:
+            role = getattr(message, "type", type(message).__name__)
+            content = _extract_text(getattr(message, "content", ""))
+            calls = getattr(message, "tool_calls", None)
+            if calls:
+                content += "\nTool calls: " + json.dumps(calls, ensure_ascii=False, default=str)
+            if content.strip():
+                transcript.append(f"{role}: {content}")
+        if not transcript:
+            return {"messages": [RemoveMessage(id=message.id) for message in old_messages]}
+
+        prompt = (
+            "Update this durable coding-session summary. Preserve the user's goals and preferences, "
+            "important decisions, files and symbols changed or inspected, commands and test outcomes, "
+            "open issues, and facts needed to continue. Keep it factual and concise.\n\n"
+            f"Previous summary:\n{state.get('conversation_summary') or '(none)'}\n\n"
+            "Older conversation to compact:\n"
+            + "\n\n".join(transcript)
+        )
+        try:
+            response = await runtime.model.ainvoke([
+                SystemMessage(content="Summarize coding-session context without inventing facts."),
+                HumanMessage(content=prompt),
+            ])
+            summary = _extract_text(getattr(response, "content", response)).strip()
+            if not summary:
+                return {}
+        except Exception:
+            logger.exception("History compaction failed; keeping the existing checkpoint history.")
+            return {}
+
+        summary = _truncate(summary, runtime.config.compact_summary_chars)
+        return {
+            "conversation_summary": summary,
+            "messages": [RemoveMessage(id=message.id) for message in old_messages],
+        }
+
+    return compact_history
 
 
 def _format_plan_summary(plan: list[dict[str, Any]], current_step: int) -> str:
@@ -320,9 +380,7 @@ def make_initialize_node(config: AgentRuntimeConfig):
             "pending_approvals": [],
             "approved_tool_call_ids": [],
             "completion_signal": None,
-            "messages": [HumanMessage(content=user_request)]
-            if not state.get("messages")
-            else [],
+            "messages": [HumanMessage(content=user_request)] if not state.get("messages") else [],
         }
 
     return initialize_node
@@ -447,6 +505,11 @@ def make_agent_node(runtime: AgentRuntime):
             f"Project map:\n{state.get('project_map', '')}",
             f"Plan:\n{_format_plan_summary(state.get('plan') or [], state.get('current_step', 0))}",
         ]
+        if state.get("conversation_summary"):
+            context_lines.append(
+                "Earlier conversation summary (use as context; current files are authoritative):\n"
+                + str(state["conversation_summary"])
+            )
         if state.get("errors"):
             recent_errors = "\n".join(f"- {e}" for e in state["errors"][-5:])
             context_lines.append(f"Recent errors:\n{recent_errors}")
@@ -460,7 +523,7 @@ def make_agent_node(runtime: AgentRuntime):
             runtime.config.max_history_messages,
         )
         invoke_messages: list[BaseMessage] = [
-            SystemMessage(content=SYSTEM_PROMPT),
+            SystemMessage(content=runtime.system_prompt),
             SystemMessage(content="\n\n".join(context_lines)),
             *bounded_history,
         ]
@@ -560,7 +623,10 @@ def make_agent_node(runtime: AgentRuntime):
             return updates
 
         # Enforce deterministic approval policy on pending tool calls.
-        approvals = classify_tool_calls(executable_calls)
+        approvals = classify_tool_calls(
+            executable_calls,
+            require_command_approval=getattr(runtime.executor, "requires_approval", False),
+        )
         if approvals:
             updates["approval_required"] = True
             updates["approval_status"] = "pending"
@@ -582,9 +648,22 @@ def make_tool_node(runtime: AgentRuntime):
     async def tool_node(state: AgentState) -> dict[str, Any]:
         last_ai = _last_ai_message(list(state.get("messages") or []))
         pending_calls = list(last_ai.tool_calls or []) if last_ai else []
+        approved_ids = state.get("approved_tool_call_ids") or []
+        if state.get("approval_status") in ("approved", "rejected"):
+            pending_calls = [call for call in pending_calls if call.get("id") in approved_ids]
         call_by_id = {str(c.get("id") or ""): c for c in pending_calls}
 
-        result = await base_tool_node.ainvoke(state)
+        tool_state = state
+        if last_ai is not None:
+            tool_state = {
+                **state,
+                "messages": [AIMessage(
+                    id=last_ai.id,
+                    content=last_ai.content,
+                    tool_calls=pending_calls,
+                )],
+            }
+        result = await base_tool_node.ainvoke(tool_state)
         out_messages = list(result.get("messages") or [])
 
         summaries: list[dict[str, Any]] = []
@@ -650,75 +729,63 @@ def make_approval_node():
         approvals = state.get("pending_approvals") or [
             req.to_dict() for req in classify_tool_calls(pending_calls)
         ]
-
-        decision = interrupt({
-            "type": "approval_required",
-            "task_id": state.get("task_id"),
-            "requests": approvals,
-        })
-
-        if isinstance(decision, bool):
-            approved = decision
-            feedback = ""
-        elif isinstance(decision, dict):
-            approved = bool(decision.get("approved", False))
-            feedback = str(decision.get("feedback") or "").strip()
-        else:
-            approved = False
-            feedback = "Invalid approval payload; action denied."
-
-        has_request_approval_only = bool(pending_calls) and all(
-            c.get("name") == "request_approval" for c in pending_calls
-        )
-
-        if approved:
-            if has_request_approval_only:
-                acks = [
-                    ToolMessage(
+        required_by_id = {str(req.get("tool_call_id")): req for req in approvals}
+        approved_ids = [
+            str(call.get("id") or "") for call in pending_calls
+            if str(call.get("id") or "") not in required_by_id
+        ]
+        rejection_messages: list[ToolMessage] = []
+        acknowledgement_messages: list[ToolMessage] = []
+        rejected_names: list[str] = []
+        for call in pending_calls:
+            call_id = str(call.get("id") or "")
+            request = required_by_id.get(call_id)
+            if request is None:
+                continue
+            decision = interrupt({
+                "type": "approval_required",
+                "task_id": state.get("task_id"),
+                "request": request,
+                "requests": [request],
+            })
+            if isinstance(decision, bool):
+                approved = decision
+                feedback = ""
+            elif isinstance(decision, dict):
+                approved = bool(decision.get("approved", False))
+                feedback = str(decision.get("feedback") or "").strip()
+            else:
+                approved = False
+                feedback = "Invalid approval payload; action denied."
+            if approved:
+                if call.get("name") == "request_approval":
+                    acknowledgement_messages.append(ToolMessage(
                         content=f"Human approved action. {feedback}".strip(),
-                        tool_call_id=str(c.get("id") or ""),
+                        tool_call_id=call_id,
                         name="request_approval",
-                    )
-                    for c in pending_calls
-                ]
-                return {
-                    "messages": acks,
-                    "approval_required": False,
-                    "approval_status": "approved",
-                    "pending_approvals": [],
-                    "approved_tool_call_ids": [],
-                    "status": "running",
-                }
-            return {
-                "approval_required": False,
-                "approval_status": "approved",
-                "pending_approvals": [],
-                "approved_tool_call_ids": [str(c.get("id") or "") for c in pending_calls],
-                "status": "running",
-            }
+                    ))
+                else:
+                    approved_ids.append(call_id)
+                continue
 
-        # Rejected: emit error ToolMessage for EVERY pending call so OpenAI pairing stays valid
-        # and NONE of the rejected calls are executed by ToolNode.
-        reason_suffix = f" Feedback: {feedback}" if feedback else ""
-        rejection_messages = [
-            ToolMessage(
+            rejected_names.append(str(call.get("name") or "tool"))
+            reason_suffix = f" Feedback: {feedback}" if feedback else ""
+            rejection_messages.append(ToolMessage(
                 content=(
-                    f"Action '{c.get('name')}' was rejected by human approval policy and was NOT executed."
+                    f"Action '{call.get('name')}' was rejected by human approval policy and was NOT executed."
                     f"{reason_suffix}"
                 ),
-                tool_call_id=str(c.get("id") or ""),
-                name=str(c.get("name") or "tool"),
+                tool_call_id=call_id,
+                name=str(call.get("name") or "tool"),
                 status="error",
-            )
-            for c in pending_calls
-        ]
+            ))
         return {
-            "messages": rejection_messages,
+            "messages": [*acknowledgement_messages, *rejection_messages],
             "approval_required": False,
-            "approval_status": "rejected",
+            "approval_status": "approved" if approved_ids or acknowledgement_messages else "rejected",
             "pending_approvals": [],
-            "approved_tool_call_ids": [],
-            "errors": [f"Approval rejected for {len(approvals) or len(pending_calls)} action(s).{reason_suffix}"],
+            "approved_tool_call_ids": approved_ids,
+            "errors": [f"Approval rejected: {', '.join(rejected_names)}."] if rejected_names else [],
             "status": "running",
         }
 
@@ -726,11 +793,17 @@ def make_approval_node():
 
 
 def make_verification_node(runtime: AgentRuntime):
-    """Inspect git status/diff and execute actual checks inside Bubblewrap."""
+    """Inspect changes and run checks, pausing for each native Windows command."""
 
-    def _run_check(command: list[str]) -> CommandVerification:
+    def _run_check(command: list[str], result: dict[str, Any] | None) -> CommandVerification:
+        if result is None:
+            return CommandVerification(
+                command=command,
+                exit_code=-1,
+                passed=False,
+                summary="User declined this verification command.",
+            )
         try:
-            result = runtime.executor.execute(command)
             exit_code = int(result["exit_code"])
             stderr = str(result.get("stderr") or "").strip()
             stdout = str(result.get("stdout") or "").strip()
@@ -749,21 +822,10 @@ def make_verification_node(runtime: AgentRuntime):
                 summary=f"Sandbox error: {exc}",
             )
 
-    def verification_node(state: AgentState) -> dict[str, Any]:
+    async def verification_node(state: AgentState) -> dict[str, Any]:
         root = Path(state["project_root"])
         checks: list[CommandVerification] = []
         issues: list[str] = []
-
-        git_status_out = ""
-        git_diff_stat_out = ""
-        try:
-            status_res = runtime.executor.execute(["git", "status", "--short"])
-            git_status_out = str(status_res.get("stdout") or "").strip()
-            diff_res = runtime.executor.execute(["git", "diff", "--stat"])
-            git_diff_stat_out = str(diff_res.get("stdout") or "").strip()
-        except SandboxError as exc:
-            issues.append(f"Git inspection failed: {exc}")
-
         # Syntax-check changed Python files that exist inside the project.
         changed_py: list[str] = []
         for rel in state.get("changed_files") or []:
@@ -776,11 +838,56 @@ def make_verification_node(runtime: AgentRuntime):
             except (OSError, ValueError):
                 continue
 
+        check_commands: list[list[str]] = []
         if changed_py:
-            checks.append(_run_check(["python3", "-m", "py_compile", *changed_py]))
+            interpreter = (
+                sys.executable
+                if getattr(runtime.executor, "requires_approval", False)
+                else "python3"
+            )
+            check_commands.append([interpreter, "-m", "py_compile", *changed_py])
+        check_commands.extend(list(cmd) for cmd in runtime.config.verification_commands)
 
-        for cmd in runtime.config.verification_commands:
-            checks.append(_run_check(list(cmd)))
+        commands = [["git", "status", "--short"], ["git", "diff", "--stat"], *check_commands]
+        approved: list[bool] = []
+        for command in commands:
+            if not getattr(runtime.executor, "requires_approval", False):
+                approved.append(True)
+                continue
+            decision = interrupt({
+                "type": "approval_required",
+                "task_id": state.get("task_id"),
+                "request": {
+                    "tool_name": "execute_command",
+                    "reason": "Verification runs a native Windows command.",
+                    "args_preview": repr(command),
+                },
+            })
+            approved.append(decision if isinstance(decision, bool) else bool(
+                isinstance(decision, dict) and decision.get("approved")
+            ))
+
+        # Do not run any command until every interruption has resumed. LangGraph
+        # replays an interrupted node, so side effects before the final interrupt
+        # would otherwise run more than once.
+        results: list[dict[str, Any] | None] = []
+        for command, allow in zip(commands, approved, strict=True):
+            if not allow:
+                results.append(None)
+                continue
+            try:
+                results.append(runtime.executor.execute(command))
+            except SandboxError as exc:
+                results.append({"exit_code": -1, "stdout": "", "stderr": str(exc)})
+
+        status_res, diff_res = results[:2]
+        git_status_out = str((status_res or {}).get("stdout") or "").strip()
+        git_diff_stat_out = str((diff_res or {}).get("stdout") or "").strip()
+        for command, result in zip(check_commands, results[2:], strict=True):
+            checks.append(_run_check(command, result))
+        for label, result in (("Git status", status_res), ("Git diff", diff_res)):
+            if result is None:
+                issues.append(f"{label} inspection was declined by the user.")
 
         for check in checks:
             if not check.passed:
@@ -821,6 +928,7 @@ def make_final_response_node(runtime: AgentRuntime):
         changed = state.get("changed_files") or []
         errors = state.get("errors") or []
         signal = state.get("completion_signal") or {}
+        plan = state.get("plan") or []
 
         lines = [
             "## Work Completed",
@@ -830,8 +938,19 @@ def make_final_response_node(runtime: AgentRuntime):
             "## Files Created / Modified",
             *([f"- {f}" for f in changed] or ["- None recorded."]),
             "",
-            "## Tests Executed",
+            "## Plan Review",
         ]
+        if plan:
+            lines.extend(
+                f"- [{step.get('status', 'pending')}] {step.get('description', '')}"
+                for step in plan
+            )
+        else:
+            lines.append("- No implementation plan was recorded.")
+        lines.extend([
+            "",
+            "## Tests Executed",
+        ])
         if checks:
             for check in checks:
                 status = "PASSED" if check.get("passed") else f"FAILED (exit {check.get('exit_code')})"
@@ -852,6 +971,7 @@ def make_final_response_node(runtime: AgentRuntime):
             "task_id": state.get("task_id"),
             "user_request": state.get("user_request"),
             "workflow_status": state.get("status"),
+            "plan": state.get("plan") or [],
             "changed_files": state.get("changed_files") or [],
             "completion_signal": state.get("completion_signal"),
             "verification_results": state.get("verification_results") or {},

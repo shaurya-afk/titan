@@ -1,4 +1,4 @@
-"""Read-only git tools executed strictly inside the Bubblewrap sandbox."""
+"""Read-only Git tools executed by the platform command executor."""
 
 from pathlib import Path
 

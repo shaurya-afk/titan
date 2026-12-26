@@ -7,7 +7,7 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
-uv tool install --reinstall --force --python 3.14 .
+uv tool install --editable --reinstall --force --python 3.14 .
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 uv tool update-shell

@@ -9,14 +9,13 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
 
+from titan.settings import get_model
 from titan.tools.filesystem.summarizer import LLM
-
-DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
 
 def load_environment() -> None:
-    """Load environment variables from .env without printing or reading secrets into code."""
-    load_dotenv(override=False)
+    """Load TITAN's own environment file, never the project being inspected."""
+    load_dotenv(Path(__file__).resolve().parents[2] / ".env", override=False)
 
 
 def configure_langsmith() -> dict[str, Any]:
@@ -65,12 +64,7 @@ def build_chat_model(
     """Construct an OpenAI-compatible ChatOpenAI client from env vars or explicit overrides."""
     load_environment()
 
-    resolved_model = (
-        model
-        or os.getenv("OPENAI_MODEL")
-        or os.getenv("MODEL_NAME")
-        or DEFAULT_MODEL
-    )
+    resolved_model = model or get_model()
     resolved_base_url = (
         base_url
         or os.getenv("OPENAI_BASE_URL")

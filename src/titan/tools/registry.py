@@ -20,9 +20,9 @@ def build_tools(
     llm: LLM | None = None,
     research_config: "ResearchConfig | None" = None,
     *,
-    enable_write: bool = True,
-    enable_execution: bool = True,
-    enable_git: bool = True,
+    enable_write: bool = False,
+    enable_execution: bool = False,
+    enable_git: bool = False,
     enable_research: bool = False,
     executor: ExecuteCommand | None = None,
 ) -> list[BaseTool]:

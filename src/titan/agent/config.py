@@ -5,9 +5,10 @@ import json
 import os
 from pathlib import Path
 
+from titan.settings import get_model
+
 HOME = Path.home() / ".titan"
 CONFIG_FILE = HOME / "config.json"
-DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
 
 def _read() -> dict:
@@ -35,13 +36,11 @@ def load_settings(setup: bool = False) -> tuple[str, str]:
     api_key = None if setup else os.getenv("NVIDIA_API_KEY") or data.get("api_key")
 
     if not api_key:
-        api_key = ("Enter your NVIDIA API key (input is hidden): ").strip()
+        api_key = getpass.getpass("Enter your NVIDIA API key (input is hidden): ").strip()
         if not api_key:
             raise SystemExit("No API key entered.")
         data["api_key"] = api_key
-        data.setdefault("model", DEFAULT_MODEL)
         _save(data)
         print(f"Saved to {CONFIG_FILE}")
 
-    model = os.getenv("NVIDIA_MODEL") or data.get("model") or DEFAULT_MODEL
-    return api_key, model
+    return api_key, get_model()

@@ -60,7 +60,10 @@ def reply(text: str) -> None:
 
 def tool_line(name: str, args: dict) -> None:
     stop()
-    detail = args.get("path") or args.get("directory") or args.get("source") or ""
+    detail = (
+        args.get("path") or args.get("directory") or args.get("source")
+        or args.get("query") or args.get("url") or args.get("problem") or ""
+    )
     if args.get("destination"):
         detail = f"{detail} -> {args['destination']}"
     out(f"  · {name}  {detail}", "dim")

@@ -8,31 +8,30 @@ Check claims against the code; if this file disagrees with it, the code wins.
 A local CLI coding assistant built with LangChain/LangGraph, using an NVIDIA
 (OpenAI-compatible) model. It runs on the folder it is started in.
 
-## Two agent paths (important)
+## Agent workflow
 
-1. **The CLI (what users run):** `agent/cli.py` -> `agent/core.py`
-   (`create_agent`). It can read files, and write them after the user approves
-   each change. It cannot run commands or git, and has no web research.
-2. **The graph (not wired to the CLI):** `agent/graph.py` with planning,
-   approval policy, verification and sandboxed commands. Changing it does not
-   change CLI behaviour.
+The installed CLI runs the LangGraph workflow in `agent/graph.py`. The graph
+plans each request, uses registered project tools, pauses for approval before
+mutations and external research, and verifies completed work. Older session
+messages are summarized and removed from the checkpoint when the history grows.
 
 ## Setup
 
 Needs `uv` and Python 3.14. Run from the repository root.
 
 ```bash
-uv sync --extra research      # includes the optional research libraries
+uv sync
 uv run titan                  # first run asks for an NVIDIA API key
 uv run titan --project <path> # work on another folder
 ```
 
-The key is stored in `~/.titan/config.json`, chats in `~/.titan/titan.db`.
-`NVIDIA_API_KEY` and `NVIDIA_MODEL` environment variables override the config.
-The CLI does not read `.env`.
+The API key is stored in `~/.titan/config.json`, chats in `~/.titan/titan.db`.
+`NVIDIA_API_KEY` overrides the saved key. `NVIDIA_MODEL` comes from TITAN's
+own `.env` and can be overridden by the process environment.
 
-The CLI and file tools are meant to run on Windows, Linux and macOS. The
-sandbox is Linux-only (Bubblewrap); on Windows, test it inside WSL2.
+The CLI supports Linux and Windows. Linux command execution uses Bubblewrap.
+Windows commands run natively after per-command approval. File tools remain
+confined to the selected project on both systems.
 
 ## Project map
 
@@ -40,19 +39,20 @@ All paths are under `src/titan/`. Imports start with `titan.`.
 
 | Path | Contents |
 |---|---|
-| `agent/cli.py` | Chat loop, slash commands, streaming |
+| `agent/cli.py` | Graph-backed chat loop, slash commands, approvals |
 | `agent/ui.py` | Terminal output, spinner, diff previews |
-| `agent/approval.py` | `WriteApproval` middleware |
-| `agent/core.py` | Model, system prompt, CLI tool selection |
+| `agent/core.py` | Project notes and system prompt |
 | `agent/config.py` | API key and model settings |
 | `agent/sessions.py` | Saved chat list |
-| `agent/graph.py`, `nodes.py`, `routing.py`, `state.py`, `schemas.py` | Graph workflow |
+| `agent/graph.py`, `nodes.py`, `routing.py`, `state.py`, `schemas.py` | CLI workflow and persisted history compaction |
 | `agent/policy.py` | Approval rules for the graph |
 | `agent/prompts.py`, `llm.py` | Graph prompts and model factory |
 | `tools/registry.py` | `build_tools()` |
 | `tools/filesystem/` | `paths.py` confinement, `reader.py`, `scanner.py`, `tools.py` |
-| `tools/execution/`, `tools/git/` | Sandboxed commands and read-only git |
-| `tools/research/` | Optional Tavily + ChromaDB research |
+| `tools/web.py` | CLI `web_search` and `web_fetch` |
+| `tools/deep_research.py` | `research_topic`: sub-topics, notes, brief |
+| `tools/execution/`, `tools/git/` | Project commands and read-only git |
+| `tools/research/` | Older Tavily + ChromaDB research, not used by the CLI |
 | `sandbox/` | `bwrap.py`, `command_executor.py` |
 
 Tests are in `src/tests/`. Installers are `install.sh` and `install.ps1`.
@@ -62,8 +62,8 @@ Tests are in `src/tests/`. Installers are `install.sh` and `install.ps1`.
 - Never read, print or commit `.env` or API keys.
 - Every CLI tool that changes files must be listed in `WRITE_TOOLS` in
   `agent/approval.py`, with a preview in `ui.show_change`.
-- Do not enable command or git tools in the CLI without a working sandbox and
-  an approval step. Never fall back to unsandboxed execution.
+- Linux commands must remain inside Bubblewrap. Windows commands run natively
+  only after explicit per-command approval.
 - Route file access through `tools/filesystem/paths.py`. Keep tool output bounded.
 - Print model and file text through `ui` so control characters are escaped.
 - Register new tools in `tools/registry.py`.
@@ -78,8 +78,8 @@ uv run python src/tests/tools_test.py
 ```
 
 Other scripts in `src/tests/` cover the sandbox, executor, agent and research.
-Sandbox tests need Linux with `bwrap`; agent or research tests may need API
-keys. Report only results you have actually seen.
+Sandbox tests need Linux with `bwrap`. Agent tests use fake models and
+executors; no NVIDIA key is needed. Report only results you have actually seen.
 
 ## Known limitations
 
