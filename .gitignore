@@ -9,7 +9,5 @@ wheels/
 # Virtual environments
 .venv
 .env
-AGENT.md
 
-tests
-
+restructure.py
